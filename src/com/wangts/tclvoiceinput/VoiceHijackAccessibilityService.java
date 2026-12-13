@@ -7,7 +7,6 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -43,9 +42,6 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     private static final long DETECT_DEBOUNCE_MS = 100L;
     private static final long KEEPALIVE_INTERVAL_MS = 30_000L;
     private static final long ASR_INJECT_DELAY_MS = 120L;
-    private static final long ASR_SESSION_LOCK_MS = 15_000L;
-    private static final long POST_ASR_GRACE_MS = 1_500L;
-    private static final long OVERLAY_COOLDOWN_MS = 1_500L;
     private static final long AZ_CLEAR_DELAY_MS = 150L;
     private static final long AZ_KEY_INTERVAL_MS = 80L;
     private static final int MAX_DFS_NODES = 600;
@@ -53,38 +49,22 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     private static volatile VoiceHijackAccessibilityService sInstance;
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
-    private volatile String mLastForegroundAppPkg = "";
-
-    // Anti-focus-steal lock: while Walleve's floating voice bar overlay is on screen during
-    // an ASR utterance, the underlying app's EditText temporarily loses focus. We MUST keep
-    // ime.view visible=false throughout the entire press->speak->release cycle so NearFieldJni
-    // properly handles down=0 (stopAudioData) and ImeManger.queryContext does not push
-    // TestModeContext into FLAG_BACKGROUND (disabled).
-    private volatile long mAsrSessionLockUntilMs = 0L;
-    private volatile long mLastWalleveOverlayMs = 0L;
-    private volatile ContextType mLastArmedType = ContextType.NONE;
-    private volatile String mLastArmedPkg = "";
-    private VoiceTarget mVoiceTarget;
-    private boolean mAwaitingResult;
+    private final VoiceSession mSession = new VoiceSession();
 
     private static final class DetectedContext {
         final ContextType type;
-        final String packageName;
+        final VoiceTarget target;
         final String label;
         final AccessibilityNodeInfo editableNode; // owned; caller must recycle
         final boolean hasClearButton;
 
-        DetectedContext(ContextType type, String pkg, String label,
+        DetectedContext(ContextType type, String pkg, int windowId, String label,
                         AccessibilityNodeInfo editableNode, boolean hasClearButton) {
             this.type = type;
-            this.packageName = pkg == null ? "" : pkg;
+            this.target = windowId < 0 || pkg.isEmpty() ? null : new VoiceTarget(pkg, windowId, type);
             this.label = label;
             this.editableNode = editableNode;
             this.hasClearButton = hasClearButton;
-        }
-
-        boolean isInputActive() {
-            return type != ContextType.NONE;
         }
 
         void recycle() {
@@ -103,6 +83,8 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         }
     };
 
+    private final Runnable mSessionTimeout = () -> refreshContextAndSyncWalleve(false);
+
     private final Runnable mKeepAliveRunnable = new Runnable() {
         @Override
         public void run() {
@@ -117,38 +99,28 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
             if (intent == null) return;
             String action = intent.getAction();
             if (WalleveController.ACTION_XIRI_QUERY.equals(action)) {
-                mVoiceTarget = currentTarget();
-                mAwaitingResult = mVoiceTarget != null;
-                // Walleve just started an ASR session (down=1) and is about to show its floating
-                // voice overlay which temporarily steals focus from the underlying EditText.
-                long now = SystemClock.uptimeMillis();
-                if (mAwaitingResult) {
-                    mAsrSessionLockUntilMs = now + ASR_SESSION_LOCK_MS;
+                int mode = Prefs.getHijackMode(context);
+                DetectedContext ctx = detectInputContext();
+                try {
+                    boolean started = mSession.begin(ctx.target, SystemClock.uptimeMillis(),
+                            mode == Prefs.MODE_DICTATION, mode == Prefs.MODE_A_PLUS_CLIPBOARD);
+                    Log.i(TAG, started ? "Dictation session started" : "No eligible input target");
+                    if (started) {
+                        mHandler.removeCallbacks(mSessionTimeout);
+                        mHandler.postDelayed(mSessionTimeout, VoiceSession.TIMEOUT_MS);
+                    }
+                } finally {
+                    ctx.recycle();
                 }
             } else if (WalleveController.ACTION_SQA_ASR.equals(action)) {
-                final String raw = intent.getStringExtra(WalleveController.EXTRA_SQA_ASR);
-                long now = SystemClock.uptimeMillis();
-                if (!mAwaitingResult || now > mAsrSessionLockUntilMs) return;
-                mAwaitingResult = false;
-                final VoiceTarget target = mVoiceTarget;
-                // Release ASR lock shortly after Walleve finishes dismissing its voice bar.
-                mAsrSessionLockUntilMs = now + POST_ASR_GRACE_MS;
-                if (raw == null || raw.trim().isEmpty()) {
-                    Log.d(TAG, "Ignored empty sqa_asr");
-                    return;
-                }
-                mHandler.postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (target == mVoiceTarget) handleAsrResult(raw, target);
-                    }
-                }, ASR_INJECT_DELAY_MS);
-                mHandler.postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        refreshContextAndSyncWalleve(false);
-                    }
-                }, POST_ASR_GRACE_MS + 150L);
+                VoiceTarget target = mSession.result(SystemClock.uptimeMillis());
+                if (target == null) return;
+                mHandler.removeCallbacks(mSessionTimeout);
+                mHandler.postDelayed(mSessionTimeout, VoiceSession.DISMISS_MS);
+                String raw = intent.getStringExtra(WalleveController.EXTRA_SQA_ASR);
+                if (raw == null || raw.trim().isEmpty()) return;
+                Log.i(TAG, "Dictation result received");
+                mHandler.postDelayed(() -> handleAsrResult(raw, target), ASR_INJECT_DELAY_MS);
             } else if (Prefs.ACTION_SYNC_STATE.equals(action)) {
                 cancelSpeech();
                 refreshContextAndSyncWalleve(true);
@@ -218,9 +190,8 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     }
 
     private void cancelSpeech() {
-        mVoiceTarget = null;
-        mAwaitingResult = false;
-        mAsrSessionLockUntilMs = 0L;
+        mHandler.removeCallbacks(mSessionTimeout);
+        mSession.reset();
     }
 
     @Override
@@ -239,10 +210,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 && !pkg.isEmpty()
                 && !isIgnoredOverlayPackage(pkg)) {
-            if (mVoiceTarget != null && !mVoiceTarget.matches(pkg, event.getWindowId())) {
-                cancelSpeech();
-            }
-            mLastForegroundAppPkg = pkg;
+            if (event.getWindowId() >= 0) mSession.windowChanged(pkg, event.getWindowId());
         }
 
         mHandler.removeCallbacks(mDetectRunnable);
@@ -250,51 +218,29 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     }
 
     private void refreshContextAndSyncWalleve(boolean force) {
-        long now = SystemClock.uptimeMillis();
         DetectedContext ctx = detectInputContext();
         try {
-            boolean active = ctx.isInputActive();
-            if (active) {
-                mLastArmedType = ctx.type;
-                mLastArmedPkg = ctx.packageName;
-            } else {
-                boolean locked = (now < mAsrSessionLockUntilMs)
-                        || (now - mLastWalleveOverlayMs) < OVERLAY_COOLDOWN_MS;
-                if (locked && Prefs.isLastInInputContext()) {
-                    // Walleve's floating voice bar temporarily stole focus during speech!
-                    // Keep visible=false so NearFieldJni processes down=0 and TestModeContext stays active.
-                    Log.d(TAG, "Holding armed state while Walleve ASR overlay is active");
-                    mHandler.removeCallbacks(mDetectRunnable);
-                    mHandler.postDelayed(mDetectRunnable, 600L);
-                    return;
-                }
+            int mode = Prefs.getHijackMode(this);
+            boolean active = mSession.observe(ctx.target, SystemClock.uptimeMillis(),
+                    mode == Prefs.MODE_DICTATION);
+            if (active && ctx.type == ContextType.NONE) {
+                // Recheck even if the overlay disappearing generates no new event.
+                mHandler.removeCallbacks(mDetectRunnable);
+                mHandler.postDelayed(mDetectRunnable, 200L);
+                return;
             }
 
             boolean statusChanged = (active != Prefs.isLastInInputContext())
                     || !ctx.label.equals(Prefs.getLastContextLabel());
             Prefs.setContextStatus(active, ctx.label);
-            WalleveController.syncState(this, active, Prefs.getHijackMode(this), force);
-            if (statusChanged && getPackageName().equals(ctx.packageName)) {
+            WalleveController.syncState(this, active, mode, force);
+            if (statusChanged && ctx.target != null && getPackageName().equals(ctx.target.pkg)) {
                 Intent ui = new Intent(Prefs.ACTION_LOG_UPDATED);
                 ui.setPackage(getPackageName());
                 sendBroadcast(ui);
             }
         } finally {
             ctx.recycle();
-        }
-    }
-
-    private VoiceTarget currentTarget() {
-        AccessibilityNodeInfo root = getTopAppWindowRoot(null);
-        if (root == null) return null;
-        try {
-            CharSequence pkg = root.getPackageName();
-            if (pkg == null || isIgnoredOverlayPackage(pkg.toString())) return null;
-            ContextType type = Prefs.isLastInInputContext() && mLastArmedPkg.contentEquals(pkg)
-                    ? mLastArmedType : ContextType.NONE;
-            return new VoiceTarget(pkg.toString(), root.getWindowId(), type);
-        } finally {
-            root.recycle();
         }
     }
 
@@ -314,15 +260,9 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     /**
      * Finds the topmost real application window root, completely ignoring Walleve's overlay,
      * SystemUI, and IME windows. Caller owns and must recycle returned root.
-     * outInfo[0] = packageName, outInfo[1] = "1"/"0" imeVisible, outInfo[2] = "1"/"0" walleveOverlay.
      */
-    private AccessibilityNodeInfo getTopAppWindowRoot(String[] outPkg) {
-        boolean imeVisible = false;
-        boolean walleveOverlayVisible = false;
+    private AccessibilityNodeInfo getTopAppWindowRoot(boolean[] imeVisible) {
         AccessibilityNodeInfo chosenRoot = null;
-        String chosenPkg = "";
-        Rect bounds = new Rect();
-
         try {
             List<AccessibilityWindowInfo> windows = getWindows();
             if (windows != null) {
@@ -331,21 +271,13 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
                     if (w == null) continue;
                     int type = w.getType();
                     if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
-                        imeVisible = true;
+                        if (imeVisible != null) imeVisible[0] = true;
                         continue;
                     }
                     AccessibilityNodeInfo root = w.getRoot();
                     if (root == null) continue;
                     String pkg = root.getPackageName() != null ? root.getPackageName().toString() : "";
-                    if (WalleveController.WALLEVE_PKG.equals(pkg)) {
-                        w.getBoundsInScreen(bounds);
-                        if (type != AccessibilityWindowInfo.TYPE_APPLICATION || bounds.height() < 900) {
-                            walleveOverlayVisible = true;
-                        }
-                        root.recycle();
-                        continue;
-                    }
-                    if ("com.android.systemui".equals(pkg) || type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    if (isIgnoredOverlayPackage(pkg) || type != AccessibilityWindowInfo.TYPE_APPLICATION) {
                         root.recycle();
                         continue;
                     }
@@ -353,7 +285,6 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
                     if (chosenRoot == null || layer > bestLayer) {
                         if (chosenRoot != null) chosenRoot.recycle();
                         chosenRoot = root;
-                        chosenPkg = pkg;
                         bestLayer = layer;
                     } else {
                         root.recycle();
@@ -364,62 +295,34 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
             Log.w(TAG, "getWindows() error: " + t.getMessage());
         }
 
-        if (walleveOverlayVisible) {
-            mLastWalleveOverlayMs = SystemClock.uptimeMillis();
-        }
-
         if (chosenRoot == null) {
             AccessibilityNodeInfo active = getRootInActiveWindow();
             if (active != null) {
-                String pkg = active.getPackageName() != null ? active.getPackageName().toString() : "";
-                if (!WalleveController.WALLEVE_PKG.equals(pkg)) {
-                    chosenRoot = active;
-                    chosenPkg = pkg;
-                } else {
-                    walleveOverlayVisible = true;
-                    mLastWalleveOverlayMs = SystemClock.uptimeMillis();
-                    active.recycle();
-                }
+                CharSequence pkg = active.getPackageName();
+                if (pkg != null && !isIgnoredOverlayPackage(pkg.toString())) return active;
+                active.recycle();
             }
-        }
-
-        if (outPkg != null && outPkg.length > 0) {
-            outPkg[0] = chosenPkg.isEmpty() ? mLastForegroundAppPkg : chosenPkg;
-        }
-        if (outPkg != null && outPkg.length > 1) {
-            outPkg[1] = imeVisible ? "1" : "0";
-        }
-        if (outPkg != null && outPkg.length > 2) {
-            outPkg[2] = walleveOverlayVisible ? "1" : "0";
         }
         return chosenRoot;
     }
 
     private DetectedContext detectInputContext() {
-        // Tier 1: Our own VoiceBridgeImeService currently has an active InputConnection
-        if (VoiceBridgeImeService.isInputActive()) {
-            return new DetectedContext(ContextType.IME_BRIDGE, mLastForegroundAppPkg,
-                    "桥接键盘已激活", null, false);
+        boolean[] imeVisible = new boolean[1];
+        AccessibilityNodeInfo root = getTopAppWindowRoot(imeVisible);
+        if (root == null) {
+            return new DetectedContext(ContextType.NONE, "", -1, "无输入框", null, false);
         }
-
-        String[] info = new String[3];
-        AccessibilityNodeInfo root = getTopAppWindowRoot(info);
-        String pkg = info[0] != null ? info[0] : "";
-        boolean imeVisible = "1".equals(info[1]);
-
-        if (!pkg.isEmpty() && !isIgnoredOverlayPackage(pkg)) {
-            mLastForegroundAppPkg = pkg;
-        }
-
         try {
-            // Tier 2: YouTube TV (Cobalt OpenGL app without native EditText)
-            if (Prefs.isYoutubeDirectSearch(this) && isYoutubePackage(pkg)) {
-                return new DetectedContext(ContextType.YOUTUBE_APP, pkg,
-                        "YouTube TV 应用内语音直搜", null, false);
+            String pkg = root.getPackageName().toString();
+            int windowId = root.getWindowId();
+            if (VoiceBridgeImeService.isInputActive()) {
+                return new DetectedContext(ContextType.IME_BRIDGE, pkg, windowId,
+                        "桥接键盘已激活", null, false);
             }
-
-            if (root == null) {
-                return new DetectedContext(ContextType.NONE, pkg, "无输入框 (" + pkg + ")", null, false);
+            if (Prefs.getHijackMode(this) != Prefs.MODE_DICTATION
+                    && Prefs.isYoutubeDirectSearch(this) && isYoutubePackage(pkg)) {
+                return new DetectedContext(ContextType.YOUTUBE_APP, pkg, windowId,
+                        "YouTube TV 应用内语音直搜", null, false);
             }
 
             // QQ Music exposes both et_search and a virtual keyboard. Its buttons drive
@@ -427,29 +330,29 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
             ScanResult scan = scanTree(root, pkg, (char) 0);
             try {
                 if (scan.passwordFocused) {
-                    return new DetectedContext(ContextType.NONE, pkg, "密码框", null, false);
+                    return new DetectedContext(ContextType.PASSWORD, pkg, windowId, "密码框", null, false);
                 }
                 if (scan.keyboard.preferGrid()) {
-                    return new DetectedContext(ContextType.AZ_GRID_KEYBOARD, pkg,
+                    return new DetectedContext(ContextType.AZ_GRID_KEYBOARD, pkg, windowId,
                             "QQ 音乐首字母键盘", null, scan.keyboard.canClear());
                 }
                 if (scan.focusedEditable != null) {
                     AccessibilityNodeInfo kept = scan.takeFocusedEditable();
-                    return new DetectedContext(ContextType.EDITABLE_NODE, pkg,
+                    return new DetectedContext(ContextType.EDITABLE_NODE, pkg, windowId,
                             "网页/输入框聚焦 (" + shortPkg(pkg) + ")", kept, false);
                 }
-                if (imeVisible && scan.firstVisibleEditable != null) {
+                if (imeVisible[0] && scan.firstVisibleEditable != null) {
                     AccessibilityNodeInfo kept = scan.takeFirstVisibleEditable();
-                    return new DetectedContext(ContextType.EDITABLE_NODE, pkg,
+                    return new DetectedContext(ContextType.EDITABLE_NODE, pkg, windowId,
                             "系统软键盘已弹出 (" + shortPkg(pkg) + ")", kept, false);
                 }
                 if (scan.keyboard.isGrid()) {
                     if (scan.firstVisibleEditable != null) {
                         AccessibilityNodeInfo kept = scan.takeFirstVisibleEditable();
-                        return new DetectedContext(ContextType.EDITABLE_NODE, pkg,
+                        return new DetectedContext(ContextType.EDITABLE_NODE, pkg, windowId,
                                 "自绘键盘+输入框 (" + shortPkg(pkg) + ")", kept, false);
                     }
-                    return new DetectedContext(ContextType.AZ_GRID_KEYBOARD, pkg,
+                    return new DetectedContext(ContextType.AZ_GRID_KEYBOARD, pkg, windowId,
                             "自绘首字母键盘 (" + shortPkg(pkg) + ")",
                             null, scan.keyboard.canClear());
                 }
@@ -457,7 +360,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
                 scan.recycleAll();
             }
 
-            return new DetectedContext(ContextType.NONE, pkg, "非输入界面 (" + shortPkg(pkg) + ")", null, false);
+            return new DetectedContext(ContextType.NONE, pkg, windowId, "非输入界面 (" + shortPkg(pkg) + ")", null, false);
         } finally {
             if (root != null) {
                 try {
@@ -561,8 +464,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     }
 
     private void handleAsrResult(String rawText, VoiceTarget target) {
-        VoiceTarget current = currentTarget();
-        if (current == null || !target.matches(current.pkg, current.windowId)) return;
+        if (!mSession.canRetry(target, SystemClock.uptimeMillis())) return;
         String text = cleanAsrText(rawText);
         if (text.isEmpty()) {
             Log.d(TAG, "Cleaned ASR text is empty, skipping");
@@ -572,15 +474,23 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         boolean replaceMode = Prefs.isReplaceMode(this);
         DetectedContext ctx = detectInputContext();
         try {
-            if (!target.pkg.equals(ctx.packageName) || target.type != ctx.type) {
+            if (ctx.target != null && (!target.matches(ctx.target.pkg, ctx.target.windowId)
+                    || ctx.type == ContextType.PASSWORD)) {
+                cancelSpeech();
                 return;
             }
+            if (ctx.target == null || (ctx.type == ContextType.NONE && target.type != ctx.type)) {
+                // The result can precede dismissal of the voice bar. Never write via a cached node.
+                mHandler.postDelayed(() -> handleAsrResult(rawText, target), ASR_INJECT_DELAY_MS);
+                return;
+            }
+            if (target.type != ctx.type) return;
             switch (ctx.type) {
                 case IME_BRIDGE:
                     reportResult("桥接键盘", VoiceBridgeImeService.commitVoiceText(text, replaceMode));
                     break;
                 case YOUTUBE_APP:
-                    reportResult("YouTube 搜索", injectYoutubeSearch(ctx.packageName, text));
+                    reportResult("YouTube 搜索", injectYoutubeSearch(target.pkg, text));
                     break;
                 case EDITABLE_NODE:
                     if (target.matches(ctx.editableNode.getPackageName(), ctx.editableNode.getWindowId())) {
@@ -609,6 +519,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
 
     private void reportResult(String route, boolean ok) {
         String message = route + (ok ? "输入完成" : "输入中止");
+        Log.i(TAG, message);
         Prefs.appendLog(this, message);
         showToastIfEnabled(message);
     }
@@ -685,7 +596,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     // A negative index denotes the optional clear operation. Never queue the remaining
     // word in advance: a page change, new utterance or failed click ends this sequence.
     private void typeGridKey(VoiceTarget target, String word, int index) {
-        if (target != mVoiceTarget) return;
+        if (!mSession.isCurrent(target)) return;
         AccessibilityNodeInfo root = getTopAppWindowRoot(null);
         if (root == null) return;
         boolean clicked;

@@ -5,7 +5,7 @@ final class VoiceTarget {
     final String pkg;
     final int windowId;
     enum ContextType {
-        NONE, IME_BRIDGE, YOUTUBE_APP, EDITABLE_NODE, AZ_GRID_KEYBOARD
+        NONE, PASSWORD, IME_BRIDGE, YOUTUBE_APP, EDITABLE_NODE, AZ_GRID_KEYBOARD
     }
 
     final ContextType type;

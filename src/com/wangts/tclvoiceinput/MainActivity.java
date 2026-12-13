@@ -78,14 +78,14 @@ public class MainActivity extends Activity {
 
         // Header
         TextView title = new TextView(this);
-        title.setText("TCL 语音输入助手  v1.0.2");
+        title.setText("TCL 语音输入助手  v1.0.3");
         title.setTextColor(Color.parseColor("#F8FAFC"));
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("在 QQ 音乐搜索页按住语音键，说出歌手或歌名。默认在输入区域外保留原厂语音控制。");
+        subtitle.setText("在搜索页按住语音键，说完松开。QQ 音乐输入首字母，B 站和 SmartTube 输入中文。");
         subtitle.setTextColor(Color.parseColor("#94A3B8"));
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
@@ -125,7 +125,7 @@ public class MainActivity extends Activity {
         mBtnMode = makeActionButton("", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                int next = (Prefs.getHijackMode(MainActivity.this) + 1) % 3;
+                int next = (Prefs.getHijackMode(MainActivity.this) + 1) % 4;
                 Prefs.setHijackMode(MainActivity.this, next);
                 Prefs.appendLog(MainActivity.this, "切换模式 -> " + Prefs.getModeTitle(next));
                 refreshUi();
@@ -301,7 +301,10 @@ public class MainActivity extends Activity {
         mBtnMode.setText("拦截模式：" + Prefs.getModeTitle(Prefs.getHijackMode(this)));
         mBtnStripPunct.setText("自动去除句末标点：" + (Prefs.isStripPunctuation(this) ? "开启 ✓" : "关闭"));
         mBtnReplaceMode.setText("输入写入方式：" + (Prefs.isReplaceMode(this) ? "覆盖原内容（自绘键盘自动先清空）" : "追加到末尾"));
-        mBtnYoutubeDirect.setText("YouTube TV 应用内语音直搜：" + (Prefs.isYoutubeDirectSearch(this) ? "开启 ✓" : "关闭"));
+        boolean dictation = Prefs.getHijackMode(this) == Prefs.MODE_DICTATION;
+        mBtnYoutubeDirect.setEnabled(!dictation);
+        mBtnYoutubeDirect.setText(dictation ? "YouTube TV 直搜（仅听写模式下停用）"
+                : "YouTube TV 应用内语音直搜：" + (Prefs.isYoutubeDirectSearch(this) ? "开启 ✓" : "关闭"));
         mBtnToast.setText("输入状态气泡提示：" + (Prefs.isShowToast(this) ? "开启 ✓" : "关闭"));
         mLogView.setText(Prefs.getLogsText());
     }

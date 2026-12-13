@@ -21,6 +21,8 @@ public final class Prefs {
     public static final int MODE_A_PLUS_CLIPBOARD = 1;
     /** Mode B: inside input boxes hijack ASR; outside input boxes restore native TCL voice search. */
     public static final int MODE_B_NATIVE_FALLBACK = 2;
+    /** Dictation only. Hold the last real input window across transient focus loss. */
+    public static final int MODE_DICTATION = 3;
 
     public static final String ACTION_SYNC_STATE = "com.wangts.tclvoiceinput.ACTION_SYNC_STATE";
     public static final String ACTION_LOG_UPDATED = "com.wangts.tclvoiceinput.ACTION_LOG_UPDATED";
@@ -45,7 +47,7 @@ public final class Prefs {
     }
 
     public static int getHijackMode(Context ctx) {
-        return sp(ctx).getInt(KEY_HIJACK_MODE, MODE_B_NATIVE_FALLBACK);
+        return sp(ctx).getInt(KEY_HIJACK_MODE, MODE_DICTATION);
     }
 
     public static void setHijackMode(Context ctx, int mode) {
@@ -88,6 +90,8 @@ public final class Prefs {
 
     public static String getModeTitle(int mode) {
         switch (mode) {
+            case MODE_DICTATION:
+                return "仅听写（框外静默，保护输入焦点）";
             case MODE_A_PLUS_CLIPBOARD:
                 return "模式 A+（框外识别并复制到剪贴板）";
             case MODE_B_NATIVE_FALLBACK:

@@ -74,7 +74,7 @@ public final class WalleveController {
         boolean wantImeVisibleSuppress;
 
         if (hijackMode == Prefs.MODE_B_NATIVE_FALLBACK) {
-            // Mode B (default): hijack only inside input boxes; restore normal TCL voice outside.
+            // Mode B: hijack only inside input boxes; restore normal TCL voice outside.
             wantAsrMode = inInputContext;
             wantImeVisibleSuppress = false;
         } else if (hijackMode == Prefs.MODE_A_PLUS_CLIPBOARD) {
@@ -82,7 +82,7 @@ public final class WalleveController {
             wantAsrMode = true;
             wantImeVisibleSuppress = false;
         } else {
-            // Mode A: always keep asrmode armed, and silence remote key outside input boxes.
+            // Mode A and dictation: always keep asrmode armed, and silence remote key outside input boxes.
             wantAsrMode = true;
             wantImeVisibleSuppress = !inInputContext;
         }
@@ -105,7 +105,10 @@ public final class WalleveController {
             if (force || stale || sLastAppliedImeVisible == null || sLastAppliedImeVisible != false) {
                 sendBroadcastAction(ctx, ACTION_IME_VIEW, EXTRA_IME_VISIBLE, false);
             }
-            if (force || stale || sLastAppliedAsrMode == null || sLastAppliedAsrMode != wantAsrMode) {
+            // Leaving suppression must reactivate the ASR context even when its
+            // cached flag was already true while the key was suppressed.
+            if (force || stale || Boolean.TRUE.equals(sLastAppliedImeVisible)
+                    || sLastAppliedAsrMode == null || sLastAppliedAsrMode != wantAsrMode) {
                 sendBroadcastAction(ctx, wantAsrMode ? ACTION_ASR_MODE : ACTION_NORMAL_MODE, null, false);
             }
         } else {
