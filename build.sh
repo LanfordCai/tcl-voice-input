@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Lightweight zero-Gradle build script for TclVoiceInput.
-# Requirements: JDK 8+ (javac, java, keytool), Android SDK (platforms + build-tools), zip.
+# Requirements: JDK 17 (javac, java, keytool), Android SDK (platforms + build-tools), zip.
 #
 # Optional environment overrides:
 #   JAVA_HOME    - Path to JDK directory (auto-detected from javac if unset)
@@ -67,6 +67,7 @@ KEY_PASS="${KEY_PASS:-android}"
 KEY_ALIAS="${KEY_ALIAS:-androiddebugkey}"
 
 if [ ! -f "$KEYSTORE" ]; then
+    umask 077
     mkdir -p "$(dirname "$KEYSTORE")"
     echo "[0/5] Generating debug keystore at $KEYSTORE..."
     "$JAVA_HOME/bin/keytool" -genkey -v \
@@ -102,7 +103,7 @@ echo "[2/5] Linking APK resources & generating R.java..."
 echo "[3/5] Compiling Java sources..."
 mapfile -t JAVA_FILES < <(find "$PROJECT_DIR/src" "$BUILD_DIR/gen" -name "*.java" | sort)
 "$JAVA_HOME/bin/javac" \
-    -source 1.8 -target 1.8 \
+    --release 8 \
     -encoding UTF-8 \
     -classpath "$ANDROID_JAR" \
     -d "$BUILD_DIR/classes" \

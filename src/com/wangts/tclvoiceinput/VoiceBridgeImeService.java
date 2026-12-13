@@ -2,6 +2,7 @@ package com.wangts.tclvoiceinput;
 
 import android.graphics.Color;
 import android.inputmethodservice.InputMethodService;
+import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -25,12 +26,23 @@ public class VoiceBridgeImeService extends InputMethodService {
 
     public static boolean isInputActive() {
         VoiceBridgeImeService inst = sInstance;
-        return inst != null && sEditorActive && inst.getCurrentInputConnection() != null;
+        return inst != null && sEditorActive && inst.getCurrentInputConnection() != null
+                && supportsVoice(inst.getCurrentInputEditorInfo());
+    }
+
+    private static boolean supportsVoice(EditorInfo info) {
+        if (info == null || info.inputType == InputType.TYPE_NULL) return false;
+        int type = info.inputType & InputType.TYPE_MASK_CLASS;
+        int variation = info.inputType & InputType.TYPE_MASK_VARIATION;
+        if (type == InputType.TYPE_CLASS_NUMBER) return variation != InputType.TYPE_NUMBER_VARIATION_PASSWORD;
+        return type != InputType.TYPE_CLASS_TEXT || (variation != InputType.TYPE_TEXT_VARIATION_PASSWORD
+                && variation != InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                && variation != InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD);
     }
 
     public static boolean commitVoiceText(String text, boolean replaceAll) {
         VoiceBridgeImeService inst = sInstance;
-        if (inst == null || !sEditorActive) return false;
+        if (inst == null || !isInputActive()) return false;
         InputConnection ic = inst.getCurrentInputConnection();
         if (ic == null) return false;
         ic.beginBatchEdit();
@@ -39,11 +51,10 @@ public class VoiceBridgeImeService extends InputMethodService {
                 ic.performContextMenuAction(android.R.id.selectAll);
                 ic.deleteSurroundingText(1000, 1000);
             }
-            ic.commitText(text, 1);
+            return ic.commitText(text, 1);
         } finally {
             ic.endBatchEdit();
         }
-        return true;
     }
 
     @Override

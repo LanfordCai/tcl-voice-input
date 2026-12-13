@@ -45,7 +45,7 @@ public final class Prefs {
     }
 
     public static int getHijackMode(Context ctx) {
-        return sp(ctx).getInt(KEY_HIJACK_MODE, MODE_A_SILENT);
+        return sp(ctx).getInt(KEY_HIJACK_MODE, MODE_B_NATIVE_FALLBACK);
     }
 
     public static void setHijackMode(Context ctx, int mode) {

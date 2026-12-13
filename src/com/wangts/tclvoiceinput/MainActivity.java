@@ -78,14 +78,14 @@ public class MainActivity extends Activity {
 
         // Header
         TextView title = new TextView(this);
-        title.setText("TCL 语音输入助手  v1.0.1");
+        title.setText("TCL 语音输入助手  v1.0.2");
         title.setTextColor(Color.parseColor("#F8FAFC"));
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         root.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("劫持原厂蓝牙遥控器语音识别，直接输入文字到输入框 / 首字母键盘 / YouTube 搜索（不弹出原厂语音搜索页）");
+        subtitle.setText("在 QQ 音乐搜索页按住语音键，说出歌手或歌名。默认在输入区域外保留原厂语音控制。");
         subtitle.setTextColor(Color.parseColor("#94A3B8"));
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
@@ -196,9 +196,13 @@ public class MainActivity extends Activity {
         Button btnResync = makeActionButton("重同步语音引擎", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                if (!VoiceHijackAccessibilityService.isRunning()) {
+                    Toast.makeText(MainActivity.this, "请先开启无障碍输入服务", Toast.LENGTH_SHORT).show();
+                    return;
+                }
                 WalleveController.ensureWalleveServiceStarted(MainActivity.this);
                 Prefs.notifySync(MainActivity.this);
-                Prefs.appendLog(MainActivity.this, "手动重同步 Walleve 劫持状态");
+                Prefs.appendLog(MainActivity.this, "已同步语音模式");
                 Toast.makeText(MainActivity.this, "已重同步 Walleve 状态", Toast.LENGTH_SHORT).show();
             }
         });
@@ -254,7 +258,7 @@ public class MainActivity extends Activity {
         // Log card
         LinearLayout logCard = makeCard();
         TextView logTitle = new TextView(this);
-        logTitle.setText("实时识别与注入日志");
+        logTitle.setText("输入状态记录");
         logTitle.setTextColor(Color.parseColor("#38BDF8"));
         logTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         logTitle.setTypeface(Typeface.DEFAULT_BOLD);
@@ -284,21 +288,21 @@ public class MainActivity extends Activity {
         boolean a11yOk = VoiceHijackAccessibilityService.isRunning();
         boolean walleveOk = WalleveController.isWalleveEnabled(this);
 
-        mStatusA11y.setText("● 无障碍劫持服务：" + (a11yOk ? "运行中 ✓" : "未开启（请先启用无障碍服务）"));
+        mStatusA11y.setText("● 无障碍输入服务：" + (a11yOk ? "运行中 ✓" : "未开启（请先启用无障碍服务）"));
         mStatusA11y.setTextColor(Color.parseColor(a11yOk ? "#4ADE80" : "#F87171"));
 
         mStatusWalleve.setText("● TCL 语音引擎 (Walleve)：" + (walleveOk ? "已就绪 ✓" : "被禁用 ✗"));
         mStatusWalleve.setTextColor(Color.parseColor(walleveOk ? "#4ADE80" : "#FBBF24"));
 
         mStatusContext.setText("● 当前焦点检测：" + Prefs.getLastContextLabel()
-                + (Prefs.isLastInInputContext() ? " [语音已武装]" : " [框外静默]"));
+                + (Prefs.isLastInInputContext() ? " [可语音输入]" : " [输入区域外]"));
         mStatusContext.setTextColor(Color.parseColor("#E2E8F0"));
 
         mBtnMode.setText("拦截模式：" + Prefs.getModeTitle(Prefs.getHijackMode(this)));
         mBtnStripPunct.setText("自动去除句末标点：" + (Prefs.isStripPunctuation(this) ? "开启 ✓" : "关闭"));
         mBtnReplaceMode.setText("输入写入方式：" + (Prefs.isReplaceMode(this) ? "覆盖原内容（自绘键盘自动先清空）" : "追加到末尾"));
         mBtnYoutubeDirect.setText("YouTube TV 应用内语音直搜：" + (Prefs.isYoutubeDirectSearch(this) ? "开启 ✓" : "关闭"));
-        mBtnToast.setText("识别结果气泡提示：" + (Prefs.isShowToast(this) ? "开启 ✓" : "关闭"));
+        mBtnToast.setText("输入状态气泡提示：" + (Prefs.isShowToast(this) ? "开启 ✓" : "关闭"));
         mLogView.setText(Prefs.getLogsText());
     }
 

@@ -21,24 +21,12 @@ if [ -z "$ADB" ] || [ ! -x "$ADB" ]; then
 fi
 
 PKG="com.wangts.tclvoiceinput"
-SVC="$PKG/$PKG.VoiceHijackAccessibilityService"
 
-echo "[1/3] Connecting to $TV_ADDR and restoring TCL Walleve native voice mode..."
 "$ADB" connect "$TV_ADDR"
-"$ADB" -s "$TV_ADDR" shell "am broadcast -a com.iflytek.xiri.ime.view -p com.tcl.walleve --ez visible false" >/dev/null 2>&1 || true
-"$ADB" -s "$TV_ADDR" shell "am broadcast -a com.tcl.walleve.action.normal -p com.tcl.walleve" >/dev/null 2>&1 || true
-
-echo "[2/3] Removing TclVoiceInput from enabled_accessibility_services (preserving others)..."
-CUR=$("$ADB" -s "$TV_ADDR" shell "settings get secure enabled_accessibility_services" | tr -d '\r\n')
-if [ -n "$CUR" ] && [ "$CUR" != "null" ]; then
-    NEW=$(echo "$CUR" | tr ':' '\n' | grep -vxF "$SVC" | paste -sd ':' - || true)
-    if [ -n "$NEW" ]; then
-        "$ADB" -s "$TV_ADDR" shell "settings put secure enabled_accessibility_services '$NEW'"
-    else
-        "$ADB" -s "$TV_ADDR" shell "settings delete secure enabled_accessibility_services"
-    fi
+# Only reset the voice mode when the assistant is currently bound. Android removes
+# its own accessibility entry on uninstall. Never rewrite other services.
+if "$ADB" -s "$TV_ADDR" shell settings get secure enabled_accessibility_services | grep -Fq "$PKG/"; then
+    "$ADB" -s "$TV_ADDR" shell am broadcast -a com.iflytek.xiri.ime.view -p com.tcl.walleve --ez visible false
+    "$ADB" -s "$TV_ADDR" shell am broadcast -a com.tcl.walleve.action.normal -p com.tcl.walleve
 fi
-
-echo "[3/3] Uninstalling $PKG..."
-"$ADB" -s "$TV_ADDR" uninstall "$PKG" || true
-echo "Done! TCL native voice search has been restored."
+"$ADB" -s "$TV_ADDR" uninstall "$PKG"

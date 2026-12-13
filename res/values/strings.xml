@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TCL 语音输入助手</string>
-    <string name="a11y_service_label">TCL 语音输入劫持服务</string>
-    <string name="a11y_service_desc">监听输入框与搜索键盘状态，将 TCL 原厂遥控器语音识别文本直接填入输入框，不触发原厂语音搜索。</string>
+    <string name="a11y_service_label">TCL 语音输入服务</string>
+    <string name="a11y_service_desc">读取当前窗口的输入框和搜索按键，使用 TCL 识别的文本填写或点击搜索键盘。可随时在无障碍设置中关闭。</string>
     <string name="ime_service_label">TCL 语音桥接键盘</string>
 </resources>

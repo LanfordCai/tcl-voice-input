@@ -74,7 +74,7 @@ public final class WalleveController {
         boolean wantImeVisibleSuppress;
 
         if (hijackMode == Prefs.MODE_B_NATIVE_FALLBACK) {
-            // Mode B: hijack only inside input boxes; restore normal TCL voice outside.
+            // Mode B (default): hijack only inside input boxes; restore normal TCL voice outside.
             wantAsrMode = inInputContext;
             wantImeVisibleSuppress = false;
         } else if (hijackMode == Prefs.MODE_A_PLUS_CLIPBOARD) {
@@ -82,7 +82,7 @@ public final class WalleveController {
             wantAsrMode = true;
             wantImeVisibleSuppress = false;
         } else {
-            // Mode A (default): always keep asrmode armed, and silence remote key outside input boxes.
+            // Mode A: always keep asrmode armed, and silence remote key outside input boxes.
             wantAsrMode = true;
             wantImeVisibleSuppress = !inInputContext;
         }

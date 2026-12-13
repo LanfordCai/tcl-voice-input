@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-click ADB installer & TCL system permission configurator for TclVoiceInput.
+# APK-only installer for TclVoiceInput.
 # Usage:
 #   ./install.sh <TV_IP[:PORT]> [--apk /path/to/TclVoiceInput.apk] [--keep-farfield]
 # Examples:
 #   ./install.sh 192.168.1.100
-#   ./install.sh 192.168.1.100:5555 --apk ./TclVoiceInput-v1.0.1.apk
+#   ./install.sh 192.168.1.100:5555 --apk ./TclVoiceInput-debug.apk
 
 usage() {
     cat <<EOF
@@ -14,15 +14,14 @@ Usage: $0 <TV_IP[:PORT]> [--apk /path/to/TclVoiceInput.apk] [--keep-farfield]
 
 Options:
   <TV_IP[:PORT]>     TCL TV IP address (port defaults to 5555 if omitted)
-  --apk <path>       Use a prebuilt APK (e.g. downloaded from GitHub Releases)
-  --keep-farfield    Do not disable TCL far-field wakeword ("小T小T")
+  --apk <path>       Use an existing local build
+  --keep-farfield    Accepted for compatibility. Far-field settings are always preserved.
   -h, --help         Show this help message
 EOF
 }
 
 TV_ADDR="${TV_ADDR:-}"
 APK=""
-DISABLE_FARFIELD=1
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -35,7 +34,6 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --keep-farfield)
-            DISABLE_FARFIELD=0
             shift
             ;;
         *)
@@ -67,9 +65,6 @@ if [ -z "$ADB" ] || [ ! -x "$ADB" ]; then
 fi
 
 PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PKG="com.wangts.tclvoiceinput"
-SVC="$PKG/$PKG.VoiceHijackAccessibilityService"
-
 if [ -z "$APK" ]; then
     if [ -f "$PROJECT_DIR/build/TclVoiceInput-debug.apk" ]; then
         APK="$PROJECT_DIR/build/TclVoiceInput-debug.apk"
@@ -85,38 +80,6 @@ if [ ! -f "$APK" ]; then
     exit 1
 fi
 
-echo "[1/5] Connecting to $TV_ADDR..."
 "$ADB" connect "$TV_ADDR"
-
-echo "[2/5] Installing $APK..."
 "$ADB" -s "$TV_ADDR" install -r "$APK"
-
-echo "[3/5] Granting TCL auto-start, overlay BAL exemption, and Doze whitelist..."
-"$ADB" -s "$TV_ADDR" shell "appops set $PKG SYSTEM_ALERT_WINDOW allow"
-"$ADB" -s "$TV_ADDR" shell "appops set $PKG APP_AUTO_START allow" >/dev/null 2>&1 || true
-"$ADB" -s "$TV_ADDR" shell "appops set $PKG APP_ASSOC_START allow" >/dev/null 2>&1 || true
-"$ADB" -s "$TV_ADDR" shell "dumpsys deviceidle whitelist +$PKG" >/dev/null 2>&1 || true
-
-echo "[4/5] Ensuring TCL Walleve voice engine is enabled..."
-"$ADB" -s "$TV_ADDR" shell "pm enable com.tcl.walleve >/dev/null 2>&1 || true"
-if [ "$DISABLE_FARFIELD" -eq 1 ]; then
-    "$ADB" -s "$TV_ADDR" shell "settings put system tcl_app_walleve_farfield_switch false" >/dev/null 2>&1 || true
-fi
-"$ADB" -s "$TV_ADDR" shell "am startservice -n com.tcl.walleve/.SpeechService >/dev/null 2>&1 || true"
-
-echo "[5/5] Enabling accessibility service (preserving existing services)..."
-CUR=$("$ADB" -s "$TV_ADDR" shell "settings get secure enabled_accessibility_services" | tr -d '\r\n')
-if [ -z "$CUR" ] || [ "$CUR" = "null" ]; then
-    NEW="$SVC"
-elif echo "$CUR" | grep -q "$SVC"; then
-    NEW="$CUR"
-else
-    NEW="$CUR:$SVC"
-fi
-"$ADB" -s "$TV_ADDR" shell "settings put secure enabled_accessibility_services '$NEW'"
-"$ADB" -s "$TV_ADDR" shell "settings put secure accessibility_enabled 1"
-"$ADB" -s "$TV_ADDR" shell "ime enable $PKG/.VoiceBridgeImeService >/dev/null 2>&1 || true"
-
-echo ""
-echo "Done! Bound accessibility services:"
-"$ADB" -s "$TV_ADDR" shell "dumpsys accessibility | grep -A 5 'Bound services:'"
+echo "APK installed. No settings changed. Enable voice input in Accessibility on the TV if desired."

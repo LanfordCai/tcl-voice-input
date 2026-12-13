@@ -39,31 +39,9 @@ public final class PinyinHelper {
         }
     }
 
-    /**
-     * Converts Chinese text into uppercase A-Z initials while preserving ASCII letters & digits.
-     * Example: "流浪地球2" -> "LLDQ2", "哪吒之魔童闹海" -> "NZZMTNH".
-     */
     public static String toInitials(Context ctx, String text) {
         if (text == null || text.isEmpty()) return "";
         ensureLoaded(ctx);
-        byte[] table = sTable;
-        StringBuilder sb = new StringBuilder(text.length());
-        for (int i = 0; i < text.length(); i++) {
-            char ch = text.charAt(i);
-            if (ch >= 'a' && ch <= 'z') {
-                sb.append((char) (ch - 'a' + 'A'));
-            } else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
-                sb.append(ch);
-            } else if (ch >= CJK_START && ch <= CJK_END) {
-                int idx = ch - CJK_START;
-                if (table != null && idx < table.length) {
-                    int b = table[idx] & 0xFF;
-                    if (b >= 'A' && b <= 'Z') {
-                        sb.append((char) b);
-                    }
-                }
-            }
-        }
-        return sb.toString();
+        return Initials.convert(text, sTable);
     }
 }

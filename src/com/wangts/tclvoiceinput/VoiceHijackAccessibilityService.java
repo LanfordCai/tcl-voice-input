@@ -12,18 +12,16 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.Toast;
 
-import java.util.HashMap;
-import java.util.HashSet;
+import com.wangts.tclvoiceinput.VoiceTarget.ContextType;
+
 import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Set;
 
 /**
  * Core accessibility service that:
@@ -48,18 +46,14 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     private static final long ASR_SESSION_LOCK_MS = 15_000L;
     private static final long POST_ASR_GRACE_MS = 1_500L;
     private static final long OVERLAY_COOLDOWN_MS = 1_500L;
-    private static final long ARMED_RECOVER_WINDOW_MS = 18_000L;
     private static final long AZ_CLEAR_DELAY_MS = 150L;
     private static final long AZ_KEY_INTERVAL_MS = 80L;
-    private static final int AZ_MIN_DISTINCT_LETTERS = 15;
     private static final int MAX_DFS_NODES = 600;
 
     private static volatile VoiceHijackAccessibilityService sInstance;
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private volatile String mLastForegroundAppPkg = "";
-    private volatile String mLastAsrText = "";
-    private volatile long mLastAsrTimeMs = 0L;
 
     // Anti-focus-steal lock: while Walleve's floating voice bar overlay is on screen during
     // an ASR utterance, the underlying app's EditText temporarily loses focus. We MUST keep
@@ -70,17 +64,8 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     private volatile long mLastWalleveOverlayMs = 0L;
     private volatile ContextType mLastArmedType = ContextType.NONE;
     private volatile String mLastArmedPkg = "";
-    private volatile String mLastArmedEditableId = "";
-    private volatile boolean mLastArmedHasClear = false;
-    private volatile long mLastArmedTimeMs = 0L;
-
-    private enum ContextType {
-        NONE,
-        IME_BRIDGE,
-        YOUTUBE_APP,
-        EDITABLE_NODE,
-        AZ_GRID_KEYBOARD
-    }
+    private VoiceTarget mVoiceTarget;
+    private boolean mAwaitingResult;
 
     private static final class DetectedContext {
         final ContextType type;
@@ -132,34 +117,30 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
             if (intent == null) return;
             String action = intent.getAction();
             if (WalleveController.ACTION_XIRI_QUERY.equals(action)) {
+                mVoiceTarget = currentTarget();
+                mAwaitingResult = mVoiceTarget != null;
                 // Walleve just started an ASR session (down=1) and is about to show its floating
                 // voice overlay which temporarily steals focus from the underlying EditText.
-                long now = System.currentTimeMillis();
-                if (Prefs.isLastInInputContext() || (now - mLastArmedTimeMs) < 3000L) {
+                long now = SystemClock.uptimeMillis();
+                if (mAwaitingResult) {
                     mAsrSessionLockUntilMs = now + ASR_SESSION_LOCK_MS;
-                    Log.i(TAG, "ASR session started (xiri QUERY); locking visible=false for "
-                            + ASR_SESSION_LOCK_MS + "ms, target=" + mLastArmedType + "/" + mLastArmedPkg);
                 }
             } else if (WalleveController.ACTION_SQA_ASR.equals(action)) {
                 final String raw = intent.getStringExtra(WalleveController.EXTRA_SQA_ASR);
-                long now = System.currentTimeMillis();
+                long now = SystemClock.uptimeMillis();
+                if (!mAwaitingResult || now > mAsrSessionLockUntilMs) return;
+                mAwaitingResult = false;
+                final VoiceTarget target = mVoiceTarget;
                 // Release ASR lock shortly after Walleve finishes dismissing its voice bar.
                 mAsrSessionLockUntilMs = now + POST_ASR_GRACE_MS;
                 if (raw == null || raw.trim().isEmpty()) {
                     Log.d(TAG, "Ignored empty sqa_asr");
                     return;
                 }
-                // Dedup identical back-to-back broadcasts within 500ms
-                if (raw.equals(mLastAsrText) && (now - mLastAsrTimeMs) < 500L) {
-                    return;
-                }
-                mLastAsrText = raw;
-                mLastAsrTimeMs = now;
-                Log.i(TAG, "Received ASR text: " + raw);
                 mHandler.postDelayed(new Runnable() {
                     @Override
                     public void run() {
-                        handleAsrResult(raw);
+                        if (target == mVoiceTarget) handleAsrResult(raw, target);
                     }
                 }, ASR_INJECT_DELAY_MS);
                 mHandler.postDelayed(new Runnable() {
@@ -169,7 +150,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
                     }
                 }, POST_ASR_GRACE_MS + 150L);
             } else if (Prefs.ACTION_SYNC_STATE.equals(action)) {
-                mAsrSessionLockUntilMs = 0L;
+                cancelSpeech();
                 refreshContextAndSyncWalleve(true);
             } else if (WalleveController.ACTION_VOICE_KEY.equals(action)) {
                 int keyAction = intent.getIntExtra("keyAction", -1);
@@ -213,11 +194,12 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         mHandler.removeCallbacks(mKeepAliveRunnable);
         mHandler.postDelayed(mKeepAliveRunnable, KEEPALIVE_INTERVAL_MS);
 
-        Prefs.appendLog(this, "无障碍劫持服务已启动 (" + Prefs.getModeTitle(Prefs.getHijackMode(this)) + ")");
+        Prefs.appendLog(this, "无障碍输入服务已启动 (" + Prefs.getModeTitle(Prefs.getHijackMode(this)) + ")");
     }
 
     @Override
     public void onDestroy() {
+        cancelSpeech();
         mHandler.removeCallbacksAndMessages(null);
         try {
             unregisterReceiver(mReceiver);
@@ -232,7 +214,13 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
 
     @Override
     public void onInterrupt() {
-        // No-op
+        cancelSpeech();
+    }
+
+    private void cancelSpeech() {
+        mVoiceTarget = null;
+        mAwaitingResult = false;
+        mAsrSessionLockUntilMs = 0L;
     }
 
     @Override
@@ -251,6 +239,9 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 && !pkg.isEmpty()
                 && !isIgnoredOverlayPackage(pkg)) {
+            if (mVoiceTarget != null && !mVoiceTarget.matches(pkg, event.getWindowId())) {
+                cancelSpeech();
+            }
             mLastForegroundAppPkg = pkg;
         }
 
@@ -259,12 +250,13 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     }
 
     private void refreshContextAndSyncWalleve(boolean force) {
-        long now = System.currentTimeMillis();
-        DetectedContext ctx = detectInputContext(true);
+        long now = SystemClock.uptimeMillis();
+        DetectedContext ctx = detectInputContext();
         try {
             boolean active = ctx.isInputActive();
             if (active) {
-                rememberArmedContext(ctx, now);
+                mLastArmedType = ctx.type;
+                mLastArmedPkg = ctx.packageName;
             } else {
                 boolean locked = (now < mAsrSessionLockUntilMs)
                         || (now - mLastWalleveOverlayMs) < OVERLAY_COOLDOWN_MS;
@@ -292,14 +284,17 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         }
     }
 
-    private void rememberArmedContext(DetectedContext ctx, long now) {
-        mLastArmedType = ctx.type;
-        mLastArmedPkg = ctx.packageName;
-        mLastArmedHasClear = ctx.hasClearButton;
-        mLastArmedTimeMs = now;
-        if (ctx.editableNode != null) {
-            String vid = ctx.editableNode.getViewIdResourceName();
-            mLastArmedEditableId = vid != null ? vid : "";
+    private VoiceTarget currentTarget() {
+        AccessibilityNodeInfo root = getTopAppWindowRoot(null);
+        if (root == null) return null;
+        try {
+            CharSequence pkg = root.getPackageName();
+            if (pkg == null || isIgnoredOverlayPackage(pkg.toString())) return null;
+            ContextType type = Prefs.isLastInInputContext() && mLastArmedPkg.contentEquals(pkg)
+                    ? mLastArmedType : ContextType.NONE;
+            return new VoiceTarget(pkg.toString(), root.getWindowId(), type);
+        } finally {
+            root.recycle();
         }
     }
 
@@ -370,7 +365,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         }
 
         if (walleveOverlayVisible) {
-            mLastWalleveOverlayMs = System.currentTimeMillis();
+            mLastWalleveOverlayMs = SystemClock.uptimeMillis();
         }
 
         if (chosenRoot == null) {
@@ -382,7 +377,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
                     chosenPkg = pkg;
                 } else {
                     walleveOverlayVisible = true;
-                    mLastWalleveOverlayMs = System.currentTimeMillis();
+                    mLastWalleveOverlayMs = SystemClock.uptimeMillis();
                     active.recycle();
                 }
             }
@@ -400,12 +395,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         return chosenRoot;
     }
 
-    /**
-     * Detects the current input context using our 4-tier priority chain.
-     *
-     * @param keepEditableNode If true, keeps and returns an owned Editable AccessibilityNodeInfo.
-     */
-    private DetectedContext detectInputContext(boolean keepEditableNode) {
+    private DetectedContext detectInputContext() {
         // Tier 1: Our own VoiceBridgeImeService currently has an active InputConnection
         if (VoiceBridgeImeService.isInputActive()) {
             return new DetectedContext(ContextType.IME_BRIDGE, mLastForegroundAppPkg,
@@ -432,24 +422,17 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
                 return new DetectedContext(ContextType.NONE, pkg, "无输入框 (" + pkg + ")", null, false);
             }
 
-            // Tier 3a: Standard FOCUS_INPUT editable node
-            AccessibilityNodeInfo inputFocus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
-            if (inputFocus != null) {
-                if (inputFocus.isEditable() && inputFocus.isVisibleToUser()) {
-                    AccessibilityNodeInfo kept = keepEditableNode ? inputFocus : null;
-                    if (!keepEditableNode) inputFocus.recycle();
-                    return new DetectedContext(ContextType.EDITABLE_NODE, pkg,
-                            "输入框聚焦 (" + shortPkg(pkg) + ")", kept, false);
-                }
-                inputFocus.recycle();
-            }
-
-            // Tier 3b + Tier 4 single-pass DFS scan:
-            // - Finds focused editable nodes inside WebViews (e.g. HongguoTV search-input)
-            // - Finds first visible editable node if system IME is open
-            // - Counts distinct A-Z clickable letter tiles for self-drawn TV keyboards (e.g. KKYS)
-            ScanResult scan = scanTree(root, keepEditableNode);
+            // QQ Music exposes both et_search and a virtual keyboard. Its buttons drive
+            // the search suggestions, so give that keyboard priority over the EditText.
+            ScanResult scan = scanTree(root, pkg, (char) 0);
             try {
+                if (scan.passwordFocused) {
+                    return new DetectedContext(ContextType.NONE, pkg, "密码框", null, false);
+                }
+                if (scan.keyboard.preferGrid()) {
+                    return new DetectedContext(ContextType.AZ_GRID_KEYBOARD, pkg,
+                            "QQ 音乐首字母键盘", null, scan.keyboard.canClear());
+                }
                 if (scan.focusedEditable != null) {
                     AccessibilityNodeInfo kept = scan.takeFocusedEditable();
                     return new DetectedContext(ContextType.EDITABLE_NODE, pkg,
@@ -460,15 +443,15 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
                     return new DetectedContext(ContextType.EDITABLE_NODE, pkg,
                             "系统软键盘已弹出 (" + shortPkg(pkg) + ")", kept, false);
                 }
-                if (scan.distinctLetters.size() >= AZ_MIN_DISTINCT_LETTERS) {
+                if (scan.keyboard.isGrid()) {
                     if (scan.firstVisibleEditable != null) {
                         AccessibilityNodeInfo kept = scan.takeFirstVisibleEditable();
                         return new DetectedContext(ContextType.EDITABLE_NODE, pkg,
                                 "自绘键盘+输入框 (" + shortPkg(pkg) + ")", kept, false);
                     }
                     return new DetectedContext(ContextType.AZ_GRID_KEYBOARD, pkg,
-                            "自绘首字母键盘 (" + shortPkg(pkg) + ", " + scan.distinctLetters.size() + "键)",
-                            null, scan.hasClearButton);
+                            "自绘首字母键盘 (" + shortPkg(pkg) + ")",
+                            null, scan.keyboard.canClear());
                 }
             } finally {
                 scan.recycleAll();
@@ -487,9 +470,14 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
     private static final class ScanResult {
         AccessibilityNodeInfo focusedEditable;
         AccessibilityNodeInfo firstVisibleEditable;
-        final Set<Character> distinctLetters = new HashSet<Character>();
-        boolean hasClearButton = false;
-        int visited = 0;
+        final SearchKeyboard keyboard;
+        AccessibilityNodeInfo button;
+        boolean passwordFocused;
+        int visited;
+
+        ScanResult(String pkg) {
+            keyboard = new SearchKeyboard(pkg);
+        }
 
         AccessibilityNodeInfo takeFocusedEditable() {
             AccessibilityNodeInfo n = focusedEditable;
@@ -504,6 +492,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         }
 
         void recycleAll() {
+            if (button != null) button.recycle();
             if (focusedEditable != null) {
                 try { focusedEditable.recycle(); } catch (Throwable ignored) {}
                 focusedEditable = null;
@@ -515,37 +504,31 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         }
     }
 
-    private ScanResult scanTree(AccessibilityNodeInfo root, boolean keepEditable) {
-        ScanResult res = new ScanResult();
-        dfsScan(root, res, keepEditable);
-        return res;
+    private ScanResult scanTree(AccessibilityNodeInfo root, String pkg, char wanted) {
+        ScanResult scan = new ScanResult(pkg);
+        dfsScan(root, scan, wanted);
+        return scan;
     }
 
-    private void dfsScan(AccessibilityNodeInfo node, ScanResult res, boolean keepEditable) {
+    private void dfsScan(AccessibilityNodeInfo node, ScanResult res, char wanted) {
         if (node == null || res.visited >= MAX_DFS_NODES) return;
         res.visited++;
-
-        boolean visible = node.isVisibleToUser();
-        if (visible) {
-            if (node.isEditable()) {
+        if (node.isVisibleToUser()) {
+            if (node.isPassword()) {
+                if (node.isFocused()) res.passwordFocused = true;
+            } else if (node.isEditable()) {
                 if (node.isFocused() && res.focusedEditable == null) {
-                    res.focusedEditable = keepEditable ? AccessibilityNodeInfo.obtain(node) : AccessibilityNodeInfo.obtain(node);
+                    res.focusedEditable = AccessibilityNodeInfo.obtain(node);
                 } else if (res.firstVisibleEditable == null) {
                     res.firstVisibleEditable = AccessibilityNodeInfo.obtain(node);
                 }
-            }
-
-            CharSequence textCs = node.getText();
-            if (textCs != null) {
-                String t = textCs.toString().trim();
-                if (t.length() == 1) {
-                    char c = Character.toUpperCase(t.charAt(0));
-                    if (c >= 'A' && c <= 'Z' && isClickableOrClickableParent(node)) {
-                        res.distinctLetters.add(c);
-                    }
-                } else if (!res.hasClearButton && isClearLabel(t, node.getViewIdResourceName())) {
-                    if (isClickableOrClickableParent(node)) {
-                        res.hasClearButton = true;
+            } else if (node.isEnabled()) {
+                CharSequence text = node.getText();
+                String label = text == null ? "" : text.toString().trim();
+                if (node.isClickable() || (!label.isEmpty() && isClickableOrClickableParent(node))) {
+                    char key = res.keyboard.add(node.getViewIdResourceName(), label);
+                    if (wanted != 0 && wanted == key && res.button == null) {
+                        res.button = AccessibilityNodeInfo.obtain(node);
                     }
                 }
             }
@@ -556,7 +539,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
                 try {
-                    dfsScan(child, res, keepEditable);
+                    dfsScan(child, res, wanted);
                 } finally {
                     child.recycle();
                 }
@@ -569,7 +552,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         AccessibilityNodeInfo parent = node.getParent();
         if (parent != null) {
             try {
-                return parent.isClickable();
+                return parent.isEnabled() && parent.isClickable();
             } finally {
                 parent.recycle();
             }
@@ -577,24 +560,9 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         return false;
     }
 
-    private boolean isClearLabel(String text, String viewId) {
-        if ("清空".equals(text) || "清除".equals(text) || "Clear".equalsIgnoreCase(text)) {
-            return true;
-        }
-        if (viewId != null) {
-            String lower = viewId.toLowerCase(Locale.US);
-            if (lower.endsWith("clear") || lower.contains("_clear") || lower.contains("txt_clear")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    // =========================================================================
-    // ASR Result Dispatch & 4-Tier Injection
-    // =========================================================================
-
-    private void handleAsrResult(String rawText) {
+    private void handleAsrResult(String rawText, VoiceTarget target) {
+        VoiceTarget current = currentTarget();
+        if (current == null || !target.matches(current.pkg, current.windowId)) return;
         String text = cleanAsrText(rawText);
         if (text.isEmpty()) {
             Log.d(TAG, "Cleaned ASR text is empty, skipping");
@@ -602,151 +570,47 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
         }
 
         boolean replaceMode = Prefs.isReplaceMode(this);
-        DetectedContext ctx = detectInputContext(true);
-        if (ctx.type == ContextType.NONE) {
-            DetectedContext recovered = tryRecoverArmedContext(ctx.packageName);
-            if (recovered != null) {
-                ctx.recycle();
-                ctx = recovered;
-            }
-        }
+        DetectedContext ctx = detectInputContext();
         try {
+            if (!target.pkg.equals(ctx.packageName) || target.type != ctx.type) {
+                return;
+            }
             switch (ctx.type) {
-                case IME_BRIDGE: {
-                    boolean ok = VoiceBridgeImeService.commitVoiceText(text, replaceMode);
-                    Prefs.appendLog(this, "[桥接键盘] " + text + (ok ? " ✓" : " ✗"));
-                    showToastIfEnabled("语音输入: " + text);
+                case IME_BRIDGE:
+                    reportResult("桥接键盘", VoiceBridgeImeService.commitVoiceText(text, replaceMode));
                     break;
-                }
-                case YOUTUBE_APP: {
-                    boolean ok = injectYoutubeSearch(ctx.packageName, text);
-                    Prefs.appendLog(this, "[YouTube搜索] " + text + (ok ? " ✓" : " ✗"));
-                    showToastIfEnabled(ok ? ("YouTube 搜索: " + text) : ("YouTube 搜索启动失败: " + text));
+                case YOUTUBE_APP:
+                    reportResult("YouTube 搜索", injectYoutubeSearch(ctx.packageName, text));
                     break;
-                }
-                case EDITABLE_NODE: {
-                    boolean ok = injectEditableNode(ctx.editableNode, text, replaceMode);
-                    Prefs.appendLog(this, "[输入框:" + shortPkg(ctx.packageName) + "] " + text + (ok ? " ✓" : " ✗"));
-                    showToastIfEnabled(ok ? ("语音输入: " + text) : ("填入失败，已复制: " + text));
-                    if (!ok) {
-                        copyToClipboard(text);
+                case EDITABLE_NODE:
+                    if (target.matches(ctx.editableNode.getPackageName(), ctx.editableNode.getWindowId())) {
+                        reportResult("输入框", injectEditableNode(ctx.editableNode, text, replaceMode));
                     }
                     break;
-                }
-                case AZ_GRID_KEYBOARD: {
+                case AZ_GRID_KEYBOARD:
                     String initials = PinyinHelper.toInitials(this, text);
                     if (initials.isEmpty()) {
-                        Prefs.appendLog(this, "[首字母键盘:" + shortPkg(ctx.packageName) + "] 无法转首字母: " + text);
-                        showToastIfEnabled("无匹配字母: " + text);
+                        reportResult("首字母键盘", false);
                     } else {
-                        Prefs.appendLog(this, "[首字母键盘:" + shortPkg(ctx.packageName) + "] " + text + " -> " + initials);
-                        showToastIfEnabled("语音首字母: " + text + " → " + initials);
-                        injectAzGridSequence(initials, replaceMode && ctx.hasClearButton);
+                        typeGridKey(target, initials, replaceMode && ctx.hasClearButton ? -1 : 0);
                     }
                     break;
-                }
                 case NONE:
-                default: {
-                    int mode = Prefs.getHijackMode(this);
-                    if (mode == Prefs.MODE_A_PLUS_CLIPBOARD) {
+                    if (Prefs.getHijackMode(this) == Prefs.MODE_A_PLUS_CLIPBOARD) {
                         copyToClipboard(text);
-                        Prefs.appendLog(this, "[框外已复制] " + text);
-                        showToastIfEnabled("已复制语音文本: " + text);
-                    } else {
-                        // Mode A: silently ignore and re-assert key suppression
-                        Prefs.appendLog(this, "[框外静默忽略] " + text);
-                        WalleveController.syncState(this, false, mode, true);
+                        showToastIfEnabled("已复制语音文本");
                     }
                     break;
-                }
             }
         } finally {
             ctx.recycle();
         }
     }
 
-    /**
-     * If Walleve's floating voice bar temporarily stole window focus from the underlying EditText
-     * right before sqa_asr arrived, recover the armed target on the same foreground app.
-     */
-    private DetectedContext tryRecoverArmedContext(String currentTopPkg) {
-        long now = System.currentTimeMillis();
-        if (mLastArmedType == ContextType.NONE || (now - mLastArmedTimeMs) > ARMED_RECOVER_WINDOW_MS) {
-            return null;
-        }
-        String pkg = (currentTopPkg != null && !currentTopPkg.isEmpty()) ? currentTopPkg : mLastForegroundAppPkg;
-        if (!mLastArmedPkg.isEmpty() && !pkg.isEmpty() && !mLastArmedPkg.equals(pkg)) {
-            return null;
-        }
-        if (mLastArmedType == ContextType.YOUTUBE_APP && Prefs.isYoutubeDirectSearch(this)) {
-            return new DetectedContext(ContextType.YOUTUBE_APP, mLastArmedPkg,
-                    "YouTube TV (恢复焦点)", null, false);
-        }
-        if (mLastArmedType == ContextType.AZ_GRID_KEYBOARD) {
-            return new DetectedContext(ContextType.AZ_GRID_KEYBOARD, mLastArmedPkg,
-                    "自绘首字母键盘 (恢复焦点)", null, mLastArmedHasClear);
-        }
-        if (mLastArmedType == ContextType.EDITABLE_NODE) {
-            AccessibilityNodeInfo root = getTopAppWindowRoot(null);
-            if (root != null) {
-                try {
-                    AccessibilityNodeInfo node = findEditableNodeForRecovery(root, mLastArmedEditableId, new int[]{0});
-                    if (node != null) {
-                        Log.i(TAG, "Recovered unfocused EditText after Walleve overlay on " + mLastArmedPkg);
-                        return new DetectedContext(ContextType.EDITABLE_NODE, mLastArmedPkg,
-                                "输入框 (恢复焦点)", node, false);
-                    }
-                } finally {
-                    root.recycle();
-                }
-            }
-        }
-        return null;
-    }
-
-    private AccessibilityNodeInfo findEditableNodeForRecovery(AccessibilityNodeInfo root, String preferredViewId, int[] visited) {
-        AccessibilityNodeInfo[] fallback = new AccessibilityNodeInfo[1];
-        AccessibilityNodeInfo exact = dfsFindEditable(root, preferredViewId, visited, fallback);
-        if (exact != null) {
-            if (fallback[0] != null) {
-                fallback[0].recycle();
-            }
-            return exact;
-        }
-        return fallback[0];
-    }
-
-    private AccessibilityNodeInfo dfsFindEditable(AccessibilityNodeInfo node, String preferredViewId, int[] visited, AccessibilityNodeInfo[] fallback) {
-        if (node == null || visited[0] >= MAX_DFS_NODES) return null;
-        visited[0]++;
-        if (node.isVisibleToUser() && node.isEditable()) {
-            if (preferredViewId != null && !preferredViewId.isEmpty()
-                    && preferredViewId.equals(node.getViewIdResourceName())) {
-                return AccessibilityNodeInfo.obtain(node);
-            }
-            if (fallback[0] == null) {
-                fallback[0] = AccessibilityNodeInfo.obtain(node);
-            }
-        }
-        int count = node.getChildCount();
-        for (int i = 0; i < count && visited[0] < MAX_DFS_NODES; i++) {
-            AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) {
-                try {
-                    AccessibilityNodeInfo found = dfsFindEditable(child, preferredViewId, visited, fallback);
-                    if (found != null) {
-                        if (fallback[0] != null) {
-                            fallback[0].recycle();
-                            fallback[0] = null;
-                        }
-                        return found;
-                    }
-                } finally {
-                    child.recycle();
-                }
-            }
-        }
-        return null;
+    private void reportResult(String route, boolean ok) {
+        String message = route + (ok ? "输入完成" : "输入中止");
+        Prefs.appendLog(this, message);
+        showToastIfEnabled(message);
     }
 
     private String cleanAsrText(String raw) {
@@ -778,13 +642,13 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
             startActivity(intent);
             return true;
         } catch (Throwable t) {
-            Log.e(TAG, "Failed launching YouTube search deeplink", t);
+            Log.w(TAG, "YouTube search unavailable");
             return false;
         }
     }
 
     private boolean injectEditableNode(AccessibilityNodeInfo node, String text, boolean replaceMode) {
-        if (node == null) return false;
+        if (node == null || node.isPassword()) return false;
         try {
             if (!node.isFocused()) {
                 node.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
@@ -812,143 +676,38 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
                 return true;
             }
 
-            // Fallback: Clipboard + ACTION_PASTE
-            Log.w(TAG, "ACTION_SET_TEXT returned false, falling back to clipboard paste");
-            copyToClipboard(text);
-            if (replaceMode && !node.isShowingHintText() && node.getText() != null) {
-                int len = node.getText().length();
-                if (len > 0) {
-                    Bundle selAll = new Bundle();
-                    selAll.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0);
-                    selAll.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, len);
-                    node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selAll);
-                }
-            }
-            return node.performAction(AccessibilityNodeInfo.ACTION_PASTE);
-        } catch (Throwable t) {
-            Log.e(TAG, "injectEditableNode error", t);
+            return false;
+        } catch (RuntimeException e) {
             return false;
         }
     }
 
-    private void injectAzGridSequence(final String initials, boolean clickClearFirst) {
-        long delay = 0L;
-        if (clickClearFirst) {
-            mHandler.post(new Runnable() {
-                @Override
-                public void run() {
-                    clickClearButtonInTopWindow();
-                }
-            });
-            delay += AZ_CLEAR_DELAY_MS;
-        }
-
-        for (int i = 0; i < initials.length(); i++) {
-            final char ch = initials.charAt(i);
-            mHandler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    clickSingleTileInTopWindow(ch);
-                }
-            }, delay);
-            delay += AZ_KEY_INTERVAL_MS;
-        }
-    }
-
-    private boolean clickClearButtonInTopWindow() {
+    // A negative index denotes the optional clear operation. Never queue the remaining
+    // word in advance: a page change, new utterance or failed click ends this sequence.
+    private void typeGridKey(VoiceTarget target, String word, int index) {
+        if (target != mVoiceTarget) return;
         AccessibilityNodeInfo root = getTopAppWindowRoot(null);
-        if (root == null) return false;
+        if (root == null) return;
+        boolean clicked;
         try {
-            AccessibilityNodeInfo clearNode = findClearNode(root, new int[]{0});
-            if (clearNode != null) {
-                try {
-                    return performClickOrParentClick(clearNode);
-                } finally {
-                    clearNode.recycle();
-                }
+            if (!target.matches(root.getPackageName(), root.getWindowId())) return;
+            char wanted = index < 0 ? SearchKeyboard.CLEAR : word.charAt(index);
+            ScanResult scan = scanTree(root, target.pkg, wanted);
+            try {
+                clicked = !scan.passwordFocused && scan.keyboard.accepts(word)
+                        && scan.button != null && performClickOrParentClick(scan.button);
+            } finally {
+                scan.recycleAll();
             }
-            return false;
         } finally {
             root.recycle();
         }
-    }
-
-    private boolean clickSingleTileInTopWindow(char targetChar) {
-        AccessibilityNodeInfo root = getTopAppWindowRoot(null);
-        if (root == null) return false;
-        try {
-            AccessibilityNodeInfo tile = findTileNode(root, targetChar, new int[]{0});
-            if (tile != null) {
-                try {
-                    boolean ok = performClickOrParentClick(tile);
-                    Log.d(TAG, "Clicked A-Z tile '" + targetChar + "' -> " + ok);
-                    return ok;
-                } finally {
-                    tile.recycle();
-                }
-            }
-            Log.w(TAG, "Tile not found for char '" + targetChar + "'");
-            return false;
-        } finally {
-            root.recycle();
+        if (!clicked || index + 1 == word.length()) {
+            reportResult("首字母键盘", clicked);
+            return;
         }
-    }
-
-    private AccessibilityNodeInfo findTileNode(AccessibilityNodeInfo node, char targetUpper, int[] visited) {
-        if (node == null || visited[0] >= MAX_DFS_NODES) return null;
-        visited[0]++;
-
-        if (node.isVisibleToUser()) {
-            CharSequence cs = node.getText();
-            if (cs != null) {
-                String t = cs.toString().trim();
-                if (t.length() == 1 && Character.toUpperCase(t.charAt(0)) == targetUpper
-                        && isClickableOrClickableParent(node)) {
-                    return AccessibilityNodeInfo.obtain(node);
-                }
-            }
-        }
-
-        int count = node.getChildCount();
-        for (int i = 0; i < count && visited[0] < MAX_DFS_NODES; i++) {
-            AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) {
-                try {
-                    AccessibilityNodeInfo found = findTileNode(child, targetUpper, visited);
-                    if (found != null) return found;
-                } finally {
-                    child.recycle();
-                }
-            }
-        }
-        return null;
-    }
-
-    private AccessibilityNodeInfo findClearNode(AccessibilityNodeInfo node, int[] visited) {
-        if (node == null || visited[0] >= MAX_DFS_NODES) return null;
-        visited[0]++;
-
-        if (node.isVisibleToUser()) {
-            CharSequence cs = node.getText();
-            String t = cs != null ? cs.toString().trim() : "";
-            if (isClearLabel(t, node.getViewIdResourceName()) && isClickableOrClickableParent(node)) {
-                return AccessibilityNodeInfo.obtain(node);
-            }
-        }
-
-        int count = node.getChildCount();
-        for (int i = 0; i < count && visited[0] < MAX_DFS_NODES; i++) {
-            AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) {
-                try {
-                    AccessibilityNodeInfo found = findClearNode(child, visited);
-                    if (found != null) return found;
-                } finally {
-                    child.recycle();
-                }
-            }
-        }
-        return null;
+        mHandler.postDelayed(() -> typeGridKey(target, word, index + 1),
+                index < 0 ? AZ_CLEAR_DELAY_MS : AZ_KEY_INTERVAL_MS);
     }
 
     private boolean performClickOrParentClick(AccessibilityNodeInfo node) {
@@ -975,7 +734,7 @@ public class VoiceHijackAccessibilityService extends AccessibilityService {
                 cm.setPrimaryClip(ClipData.newPlainText("tcl_voice", text));
             }
         } catch (Throwable t) {
-            Log.w(TAG, "Clipboard copy failed: " + t.getMessage());
+            Log.w(TAG, "Clipboard copy failed");
         }
     }
 
